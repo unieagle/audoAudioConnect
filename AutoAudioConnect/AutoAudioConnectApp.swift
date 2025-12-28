@@ -4,6 +4,7 @@ import CoreGraphics
 import CoreAudio
 import AudioToolbox
 import Combine
+import ServiceManagement
 
 // MARK: - App Entry
 
@@ -32,6 +33,10 @@ struct MenuPanel: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Toggle("启用自动切换音频到 AirPods", isOn: $model.enabled)
+                Spacer()
+            }
+            HStack {
+                Toggle("开机自动启动", isOn: $model.launchAtLogin)
                 Spacer()
             }
 
@@ -95,6 +100,9 @@ struct MenuPanel: View {
 @MainActor
 final class AppModel: ObservableObject {
     @Published var enabled: Bool = true
+    @Published var launchAtLogin: Bool = false {
+        didSet { applyLaunchAtLogin(launchAtLogin) }
+    }
     @Published var airPodsNameKeyword: String = "AirPods"
     @Published var isVisionProActive: Bool = false
     @Published var currentOutputName: String = ""
@@ -107,6 +115,9 @@ final class AppModel: ObservableObject {
     func start() {
         if watcher != nil { return }
 
+        // 同步登录启动状态（读取系统实际状态）
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+
         log("启动：注册显示器变更回调（事件驱动）")
         watcher = DisplayWatcher { [weak self] flags in
             self?.onDisplayChanged(flags: flags)
@@ -117,6 +128,23 @@ final class AppModel: ObservableObject {
     }
 
     func clearLogs() { logs.removeAll() }
+
+    private func applyLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+                log("[设置] 已开启开机自动启动")
+            } else {
+                try SMAppService.mainApp.unregister()
+                log("[设置] 已关闭开机自动启动")
+            }
+        } catch {
+            log("[错误] 设置开机自启失败：\(error.localizedDescription)")
+            // 回滚 UI 状态以反映系统真实状态
+            let actual = (SMAppService.mainApp.status == .enabled)
+            if actual != launchAtLogin { launchAtLogin = actual }
+        }
+    }
 
     func checkNow() {
         debounceEvaluate(reason: "手动检测")
@@ -197,7 +225,7 @@ final class AppModel: ObservableObject {
 /// 后台检测 Vision Pro 虚拟显示器状态（脱离主 actor）
 func detectVisionProVirtualDisplay() async -> Bool {
     await Task.detached(priority: .utility) {
-        VisionProDetector.isVisionProVirtualDisplayActive()
+        await VisionProDetector.isVisionProVirtualDisplayActive()
     }.value
 }
 
@@ -231,13 +259,13 @@ final class DisplayWatcher {
 //   Virtual Device: Yes
 
 enum VisionProDetector {
-    static func isVisionProVirtualDisplayActive() -> Bool {
-        let (code, out, err) = Shell.run("/usr/sbin/system_profiler", ["SPDisplaysDataType"])
+    nonisolated static func isVisionProVirtualDisplayActive() async -> Bool {
+        let (code, out, err) = await Shell.run("/usr/sbin/system_profiler", ["SPDisplaysDataType"])
         guard code == 0 else { _ = err; return false }
         return parseDisplays(out)
     }
 
-    private static func parseDisplays(_ text: String) -> Bool {
+    nonisolated private static func parseDisplays(_ text: String) -> Bool {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
 
         var inDisplays = false
@@ -352,7 +380,7 @@ enum AudioSwitcher {
     private static func setDefaultOutput(_ id: AudioDeviceID) throws {
         var dev = id
         let system = AudioObjectID(kAudioObjectSystemObject)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let size = UInt32(MemoryLayout<AudioDeviceID>.size)
 
         // 默认输出（媒体音频）
         var outAddr = AudioObjectPropertyAddress(
@@ -361,7 +389,7 @@ enum AudioSwitcher {
             mElement: kAudioObjectPropertyElementMain
         )
 
-        var status = AudioObjectSetPropertyData(system, &outAddr, 0, nil, size, &dev)
+        let status = AudioObjectSetPropertyData(system, &outAddr, 0, nil, size, &dev)
         guard status == noErr else { throw AudioSwitcherError.coreAudio(status) }
 
         // 可选：系统提示音也跟随（你不需要可以删掉）
@@ -420,7 +448,7 @@ enum AudioSwitcher {
 
 enum Shell {
     @discardableResult
-    static func run(_ executable: String, _ args: [String]) -> (Int32, String, String) {
+    static func run(_ executable: String, _ args: [String]) async -> (Int32, String, String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = args
@@ -431,11 +459,15 @@ enum Shell {
         p.standardError = errPipe
 
         do {
-            try p.run()
+            // Launch the process on the main actor to satisfy API isolation, then continue off-main.
+            try await MainActor.run {
+                try p.run()
+            }
         } catch {
             return (127, "", "Failed to run \(executable): \(error)")
         }
 
+        // Perform blocking reads off the main actor.
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
         let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
